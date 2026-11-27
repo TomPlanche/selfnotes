@@ -32,7 +32,7 @@ The server logs how many people it loaded, and from which file, as it starts. `d
 
 ## Statuses from the editor
 
-[`tasks.json`](./tasks.json) here is a starting point for driving [note statuses](../../README.md#statuses) without leaving Zed. Copy it into your notes repository as `.zed/tasks.json` (or merge it into `~/.config/zed/tasks.json` to have the tasks everywhere), then run `task: spawn` from the command palette.
+[`tasks.json`](./tasks.json) here is a starting point for driving [note statuses](../../docs/statuses.md) without leaving Zed. Copy it into your notes repository as `.zed/tasks.json` (or merge it into `~/.config/zed/tasks.json` to have the tasks everywhere), then run `task: spawn` from the command palette.
 
 It defines five tasks:
 
