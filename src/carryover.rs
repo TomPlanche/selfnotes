@@ -40,10 +40,7 @@ struct Task {
 /// `Wednesday` should say which entry it was actually filled from.
 pub fn last_day_fields(root: &Path, format: &str, section: &str, before: NaiveDate) -> Vec<(String, String)> {
     let previous = previous_entry(root, format, before);
-    let tasks = previous
-        .as_ref()
-        .map(|(_, path)| tasks_in(path, section))
-        .unwrap_or_default();
+    let tasks = previous.as_ref().map_or_default(|(_, path)| tasks_in(path, section));
     let named_day = previous
         .as_ref()
         .map_or_else(|| previous_working_day(before), |(date, _)| Some(*date));

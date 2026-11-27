@@ -1,8 +1,9 @@
 //! Enumerating note files and extracting their tags and wikilinks.
 //!
 //! Notes are plain text on disk, so tags and links are text conventions embedded in each file rather than a separate
-//! database: `#tag` hashtags in the body, an optional `+++`-delimited TOML frontmatter carrying `tags = [...]` (plus a
-//! human `title` and `aliases` a note can be addressed by, and a `status` recording where it sits in its workflow),
+//! database: `#tag` hashtags in the body, an optional frontmatter (`+++`-delimited TOML or `---`-delimited YAML, see
+//! [`crate::frontmatter`]) carrying a list of `tags` (plus a human `title` and `aliases` a note can be addressed by,
+//! and a `status` recording where it sits in its workflow),
 //! and `[[note-name]]` wikilinks between notes. This module walks the same journal and custom-folder locations that
 //! listing does, then parses those conventions so the `tags`, `links`, `open`, `search`, and `board` commands (and
 //! `list --tag`) can query them.
@@ -14,9 +15,11 @@ use std::time::SystemTime;
 use anyhow::{Context as _, Result};
 use glob::glob;
 use serde::Deserialize;
+use yaml_rust2::Yaml;
 
 use crate::config::{Config, FolderConfig};
 use crate::entry;
+use crate::frontmatter::{self, Format, Frontmatter};
 
 /// Source label used for built-in journal entries; also the reserved `--folder` value that selects them.
 pub const JOURNAL_SOURCE: &str = "journal";
@@ -248,8 +251,8 @@ pub struct Parsed {
 /// skipped rather than collected as a tag; `0` disables that heuristic. It never affects frontmatter tags, which are
 /// always explicit.
 pub fn parse(content: &str, hash_min_len: usize) -> Parsed {
-    let (frontmatter, body) = split_frontmatter(content);
-    let meta = frontmatter.map(frontmatter_meta).unwrap_or_default();
+    let (frontmatter, body) = frontmatter::split(content);
+    let meta = frontmatter.map_or_default(frontmatter_meta);
 
     let mut tags = meta.tags;
     let mut links = Vec::new();
@@ -272,18 +275,18 @@ pub fn parse(content: &str, hash_min_len: usize) -> Parsed {
 /// Unlike [`parse`], this reads the frontmatter alone: a status is only ever written there, so scanning the body for
 /// tags and links would be work thrown away.
 pub fn extract_status(content: &str) -> Option<String> {
-    let (frontmatter, _) = split_frontmatter(content);
+    let (frontmatter, _) = frontmatter::split(content);
 
     frontmatter.map(frontmatter_meta).and_then(|meta| meta.status)
 }
 
-/// A note's prose: everything after a leading `+++` frontmatter block, paired with the 1-based number of the file line
+/// A note's prose: everything after a leading frontmatter block, paired with the 1-based number of the file line
 /// it starts on.
 ///
 /// Searching reports line numbers against the whole file, so the offset matters: without frontmatter the body is the
 /// whole content and starts on line 1.
 pub fn body(content: &str) -> (&str, usize) {
-    let (_, body) = split_frontmatter(content);
+    let (_, body) = frontmatter::split(content);
     // `body` is a suffix of `content`, so what precedes it is exactly the frontmatter block that was skipped.
     let skipped = &content[..content.len() - body.len()];
 
@@ -306,38 +309,6 @@ pub fn matches_tags(note_tags: &[String], wanted: &[String]) -> bool {
     })
 }
 
-/// Split a leading `+++`-delimited TOML frontmatter block from the body.
-///
-/// The frontmatter must open on the very first line (`+++`) and close on a later line that is exactly `+++`. Anything
-/// else (no fence, or an unterminated one) is treated as having no frontmatter, and the whole input is the body.
-pub fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
-    let mut lines = content.split_inclusive('\n');
-
-    let Some(first) = lines.next() else {
-        return (None, content);
-    };
-    if first.trim_end() != "+++" {
-        return (None, content);
-    }
-
-    let fm_start = first.len();
-    let mut offset = fm_start;
-
-    for line in lines {
-        if line.trim_end() == "+++" {
-            let fm = &content[fm_start..offset];
-            let body = &content[offset + line.len()..];
-
-            return (Some(fm), body);
-        }
-
-        offset += line.len();
-    }
-
-    // Opening fence with no close: not valid frontmatter, so keep everything as the body.
-    (None, content)
-}
-
 /// The frontmatter fields the index cares about: tags, title, aliases, and status.
 #[derive(Default)]
 struct FrontMatterMeta {
@@ -347,9 +318,17 @@ struct FrontMatterMeta {
     status: Option<String>,
 }
 
-/// Read `tags`, `title`, `aliases`, and `status` out of a TOML frontmatter block, ignoring other keys and tolerating a
-/// parse error (returns defaults).
-fn frontmatter_meta(fm: &str) -> FrontMatterMeta {
+/// Read `tags`, `title`, `aliases`, and `status` out of a frontmatter block of either format, ignoring other keys and
+/// tolerating a parse error (returns defaults).
+fn frontmatter_meta(block: Frontmatter<'_>) -> FrontMatterMeta {
+    match block.format {
+        Format::Toml => toml_meta(block.text),
+        Format::Yaml => yaml_meta(block.text),
+    }
+}
+
+/// [`frontmatter_meta`] for a TOML block.
+fn toml_meta(fm: &str) -> FrontMatterMeta {
     #[derive(Deserialize)]
     struct FrontMatter {
         #[serde(default)]
@@ -374,6 +353,60 @@ fn frontmatter_meta(fm: &str) -> FrontMatterMeta {
             .collect(),
         // An empty `status = ""` reads as no status at all, so nothing downstream has to tell "absent" from "blank".
         status: parsed.status.as_deref().and_then(normalize_name),
+    }
+}
+
+/// [`frontmatter_meta`] for a YAML block.
+///
+/// YAML is looser than TOML about types, so this is too: a scalar that is not a string (`title: 2024`) still names
+/// something, and a single string stands for a one-item list. A lone `tags` string is split on commas, the way
+/// Obsidian reads `tags: work, idea`. A value of any other shape is ignored on its own rather than voiding the block.
+fn yaml_meta(fm: &str) -> FrontMatterMeta {
+    let Some(mapping) = frontmatter::parse_yaml(fm) else {
+        return FrontMatterMeta::default();
+    };
+    let field = |key: &str| frontmatter::yaml_get(&mapping, key);
+    let scalar = |key: &str| field(key).and_then(frontmatter::yaml_scalar);
+
+    FrontMatterMeta {
+        tags: field("tags")
+            .and_then(yaml_tags)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|tag| normalize_tag(tag))
+            .collect(),
+        title: scalar("title").and_then(|title| normalize_name(&title)),
+        aliases: field("aliases")
+            .map_or_else(Vec::new, yaml_list)
+            .iter()
+            .filter_map(|alias| normalize_name(alias))
+            .collect(),
+        status: scalar(crate::status::KEY).and_then(|status| normalize_name(&status)),
+    }
+}
+
+/// The tags a YAML `tags` value lists, or `None` when it is not a list, a string, or empty.
+///
+/// A string is split on commas; a sequence keeps each scalar item as written.
+fn yaml_tags(value: &Yaml) -> Option<Vec<String>> {
+    match value {
+        Yaml::Null => Some(Vec::new()),
+        Yaml::Array(_) => Some(yaml_list(value)),
+        _ => frontmatter::yaml_scalar(value).map(|tags| {
+            tags.split(',')
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_owned)
+                .collect()
+        }),
+    }
+}
+
+/// The scalar items of a YAML sequence, or the value itself when it is a single scalar; empty for anything else.
+fn yaml_list(value: &Yaml) -> Vec<String> {
+    match value {
+        Yaml::Array(items) => items.iter().filter_map(frontmatter::yaml_scalar).collect(),
+        _ => frontmatter::yaml_scalar(value).into_iter().collect(),
     }
 }
 
@@ -416,39 +449,35 @@ pub fn parse_tag_list(input: &str) -> Vec<String> {
     tags
 }
 
-/// Ensure the note `content` carries every tag in `tags` in a leading `+++` TOML frontmatter block.
+/// Ensure the note `content` carries every tag in `tags` in a leading frontmatter block.
 ///
 /// Applied to the raw template before rendering, so any `{{cursor}}` position downstream stays correct. With no tags,
 /// the content is returned unchanged. When the content already opens with a parseable frontmatter, the tags are merged
-/// into its `tags` array (existing entries first, new ones appended); otherwise a fresh frontmatter block is prepended.
-/// A leading frontmatter that does not parse as TOML is left untouched rather than risk corrupting it.
-pub fn ensure_frontmatter_tags(content: &str, tags: &[String]) -> String {
+/// into its `tags` list (existing entries first, new ones appended), in the block's own format; otherwise a fresh block
+/// in the `new_block` format is prepended. A leading frontmatter that does not parse, or a fence that is never closed,
+/// is left untouched rather than risk corrupting it.
+///
+/// A TOML block is re-serialized, which sorts its keys. A YAML block is edited line by line instead, so only its `tags`
+/// entry changes, and it is not touched at all when it already holds every tag.
+pub fn ensure_frontmatter_tags(content: &str, tags: &[String], new_block: Format) -> String {
     if tags.is_empty() {
         return content.to_owned();
     }
 
-    match split_frontmatter(content) {
-        (Some(frontmatter), body) => {
-            merge_frontmatter_tags(frontmatter, body, tags).unwrap_or_else(|| content.to_owned())
+    let merged = match frontmatter::split(content) {
+        (Some(block), body) => match block.format {
+            Format::Toml => merge_frontmatter_tags(block.text, body, tags),
+            Format::Yaml => merge_yaml_tags(block.text, body, tags),
         },
-        (None, _) => prepend_frontmatter_tags(content, tags),
-    }
-}
+        (None, _) if frontmatter::opening_fence(content).is_some() => None,
+        (None, _) => Some(ensure_frontmatter_tags(
+            &frontmatter::with_empty_block(content, new_block),
+            tags,
+            new_block,
+        )),
+    };
 
-/// Serialize a `tags` array as a one-line TOML assignment, e.g. `tags = ["a", "b"]\n`.
-fn serialize_tags(tags: &[String]) -> String {
-    #[derive(serde::Serialize)]
-    struct FrontMatter<'a> {
-        tags: &'a [String],
-    }
-
-    // A plain string array cannot fail to serialize; fall back to an empty block rather than panicking if it ever does.
-    toml::to_string(&FrontMatter { tags }).unwrap_or_default()
-}
-
-/// Prepend a fresh frontmatter block carrying `tags` to `content`.
-fn prepend_frontmatter_tags(content: &str, tags: &[String]) -> String {
-    format!("+++\n{}+++\n\n{content}", serialize_tags(tags))
+    merged.unwrap_or_else(|| content.to_owned())
 }
 
 /// Merge `tags` into an existing frontmatter's `tags` array and rebuild the note, or `None` if the block is not TOML.
@@ -458,13 +487,12 @@ fn merge_frontmatter_tags(frontmatter: &str, body: &str, tags: &[String]) -> Opt
     let mut merged: Vec<String> = table
         .get("tags")
         .and_then(toml::Value::as_array)
-        .map(|values| {
+        .map_or_default(|values| {
             values
                 .iter()
                 .filter_map(|value| value.as_str().map(str::to_owned))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     for tag in tags {
         if !merged.contains(tag) {
@@ -480,6 +508,43 @@ fn merge_frontmatter_tags(frontmatter: &str, body: &str, tags: &[String]) -> Opt
     let serialized = toml::to_string(&table).ok()?;
 
     Some(format!("+++\n{serialized}+++\n{body}"))
+}
+
+/// Merge `tags` into an existing YAML frontmatter's `tags` and rebuild the note, or `None` if that cannot be done
+/// safely.
+///
+/// The merged list is written back as a one-line flow sequence (`tags: ["a", "b"]`) in place of the old entry, which
+/// keeps every other line of the block as it was.
+fn merge_yaml_tags(frontmatter: &str, body: &str, tags: &[String]) -> Option<String> {
+    let mapping = frontmatter::parse_yaml(frontmatter)?;
+    let mut merged = match frontmatter::yaml_get(&mapping, "tags") {
+        Some(value) => yaml_tags(value)?,
+        None => Vec::new(),
+    };
+    let known = merged.len();
+
+    for tag in tags {
+        if !merged.contains(tag) {
+            merged.push(tag.clone());
+        }
+    }
+
+    if merged.len() == known {
+        return Some(Format::Yaml.wrap(frontmatter) + body);
+    }
+
+    let encoded = format!(
+        "[{}]",
+        merged
+            .iter()
+            .map(|tag| frontmatter::yaml_string(tag))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let expected = Yaml::Array(merged.into_iter().map(Yaml::String).collect());
+    let updated = frontmatter::set_yaml_entry(frontmatter, "tags", &encoded, &expected)?;
+
+    Some(Format::Yaml.wrap(&updated) + body)
 }
 
 /// Scan a note body line by line, collecting inline `#tag`s and `[[links]]` while skipping fenced code blocks.
@@ -762,8 +827,8 @@ mod tests {
 
     #[test]
     fn no_frontmatter_when_fence_is_absent_or_unterminated() {
-        assert_eq!(split_frontmatter("# Title\n#tag\n").0, None);
-        assert_eq!(split_frontmatter("+++\ntags = []\n\nbody without a close\n").0, None);
+        assert_eq!(frontmatter::split("# Title\n#tag\n").0, None);
+        assert_eq!(frontmatter::split("+++\ntags = []\n\nbody without a close\n").0, None);
     }
 
     #[test]
@@ -823,12 +888,12 @@ mod tests {
     fn ensure_tags_is_a_no_op_without_defaults() {
         let content = "# {{date}}\n\nbody\n";
 
-        assert_eq!(ensure_frontmatter_tags(content, &[]), content);
+        assert_eq!(ensure_frontmatter_tags(content, &[], Format::Toml), content);
     }
 
     #[test]
     fn ensure_tags_prepends_frontmatter_when_absent() {
-        let out = ensure_frontmatter_tags("# {{date}}\n\nbody\n", &["daily".into()]);
+        let out = ensure_frontmatter_tags("# {{date}}\n\nbody\n", &["daily".into()], Format::Toml);
 
         assert_eq!(out, "+++\ntags = [\"daily\"]\n+++\n\n# {{date}}\n\nbody\n");
         // The seeded tag round-trips through the parser.
@@ -839,13 +904,92 @@ mod tests {
     fn ensure_tags_merges_into_existing_frontmatter() {
         let content = "+++\ntitle = \"scrum\"\ntags = [\"standup\"]\n+++\n\n# notes\n";
 
-        let out = ensure_frontmatter_tags(content, &["daily".into(), "standup".into()]);
+        let out = ensure_frontmatter_tags(content, &["daily".into(), "standup".into()], Format::Toml);
 
         // The existing tag and key survive, `daily` is added once, and the result still parses.
         let tags = parse(&out, HASH_MIN).tags;
         assert_eq!(tags, ["standup", "daily"]);
         assert!(out.contains("title = \"scrum\""));
         assert!(out.trim_start().starts_with("+++"));
+    }
+
+    #[test]
+    fn parses_yaml_frontmatter() {
+        let content = "---\ntitle: Login bug\naliases: login-bug\ntags:\n  - work\n  - \"#bug/auth\"\nstatus: doing\n---\n\nBody with #idea.\n";
+
+        let parsed = parse(content, HASH_MIN);
+
+        assert_eq!(parsed.tags, ["work", "bug/auth", "idea"]);
+        assert_eq!(parsed.title.as_deref(), Some("Login bug"));
+        assert_eq!(parsed.aliases, ["login-bug"]);
+        assert_eq!(parsed.status.as_deref(), Some("doing"));
+        assert_eq!(extract_status(content).as_deref(), Some("doing"));
+        assert_eq!(body(content), ("\nBody with #idea.\n", 9));
+    }
+
+    #[test]
+    fn yaml_values_of_other_types_still_count() {
+        // A comma-separated tag string, a numeric title, and a mapping where a list belongs (ignored on its own).
+        let content = "---\ntags: work, 2024\ntitle: 2024\naliases:\n  nested: x\n---\nbody\n";
+
+        let parsed = parse(content, HASH_MIN);
+
+        assert_eq!(parsed.tags, ["work", "2024"]);
+        assert_eq!(parsed.title.as_deref(), Some("2024"));
+        assert_eq!(parsed.aliases, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_leading_horizontal_rule_is_body() {
+        let content = "---\nIntro with #idea.\n\n---\n\nMore.\n";
+
+        assert_eq!(parse(content, HASH_MIN).tags, ["idea"]);
+        assert_eq!(body(content), (content, 1));
+    }
+
+    #[test]
+    fn ensure_tags_merges_into_yaml_frontmatter() {
+        let content = "---\n# kept\ntitle: scrum\ntags:\n  - standup\ndate: 2026-11-27\n---\n\n# notes\n";
+
+        let out = ensure_frontmatter_tags(content, &["daily".into(), "standup".into()], Format::Toml);
+
+        // Only the `tags` entry changes: the comment, the other keys and their order stay as written.
+        assert_eq!(
+            out,
+            "---\n# kept\ntitle: scrum\ntags: [\"standup\", \"daily\"]\ndate: 2026-11-27\n---\n\n# notes\n"
+        );
+        assert_eq!(parse(&out, HASH_MIN).tags, ["standup", "daily"]);
+    }
+
+    #[test]
+    fn ensure_tags_adds_a_tags_entry_to_yaml_frontmatter() {
+        let out = ensure_frontmatter_tags("---\ntitle: t\n---\nbody\n", &["daily".into()], Format::Toml);
+
+        assert_eq!(out, "---\ntitle: t\ntags: [\"daily\"]\n---\nbody\n");
+        assert_eq!(
+            ensure_frontmatter_tags("---\n---\nbody\n", &["daily".into()], Format::Toml),
+            "---\ntags: [\"daily\"]\n---\nbody\n"
+        );
+    }
+
+    #[test]
+    fn ensure_tags_prepends_a_yaml_block_when_asked() {
+        let out = ensure_frontmatter_tags("# {{date}}\n", &["daily".into()], Format::Yaml);
+
+        assert_eq!(out, "---\ntags: [\"daily\"]\n---\n\n# {{date}}\n");
+        assert_eq!(parse(&out, HASH_MIN).tags, ["daily"]);
+    }
+
+    #[test]
+    fn ensure_tags_leaves_a_complete_or_unreadable_yaml_block_alone() {
+        let complete = "---\ntags:\n  - daily\n---\nbody\n";
+        let broken = "---\ntags: [\n---\nbody\n";
+
+        assert_eq!(
+            ensure_frontmatter_tags(complete, &["daily".into()], Format::Toml),
+            complete
+        );
+        assert_eq!(ensure_frontmatter_tags(broken, &["daily".into()], Format::Toml), broken);
     }
 
     fn indexed(path: &str, source: &str, links: &[&str]) -> IndexedNote {

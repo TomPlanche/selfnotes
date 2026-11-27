@@ -105,6 +105,7 @@ selfnotes config set cursor-format "{path}:{line}:{column}"
 selfnotes config set space-replacement "-"   # file "login bug" as login-bug.md
 selfnotes config set people-file ~/work/people.toml
 selfnotes config set hash-tag-min-len 7   # tune the git-hash-vs-tag threshold
+selfnotes config set frontmatter-format yaml   # new frontmatter blocks use `---` YAML
 selfnotes config get statuses             # the workflow, as a comma-separated list
 selfnotes config get default-status
 selfnotes config get terminal-statuses
@@ -184,7 +185,7 @@ journal  2026/07/27.md  (Sprint planning)  [2 lines]
 
 Search accepts the same filters as listing: `-n`/`--limit` (default 10) caps how many notes are shown, `--folder <name>` restricts to one source, `--tag <tag>` (repeatable) keeps only notes carrying every listed tag, with the same case-insensitive, nested-tag matching `list --tag` uses, and `--status <state>` (repeatable) keeps only notes in one of those [statuses](#statuses). Pass `-l`/`--files` to print just the paths of the matching notes, one per line, which is convenient for piping into another tool.
 
-Only a note's body is searched: a `+++` frontmatter block at the top is skipped, so a search for `tags` does not match every tagged note's metadata. Unlike tag and link parsing, fenced code blocks and inline code spans *are* searched, since finding a command or a snippet you wrote down is usually the point.
+Only a note's body is searched: a frontmatter block at the top (`+++` TOML or `---` YAML) is skipped, so a search for `tags` does not match every tagged note's metadata. Unlike tag and link parsing, fenced code blocks and inline code spans *are* searched, since finding a command or a snippet you wrote down is usually the point.
 
 ## Tags and links
 
@@ -195,7 +196,7 @@ Notes stay plain text, so tags and links are conventions written inside a note r
 A note can be tagged two ways, and both are merged:
 
 - Inline `#tag` anywhere in the body. The `#` must sit at the start of a line or after whitespace, so a markdown heading (`# Title`) or a URL fragment (`page#anchor`) is never mistaken for a tag. Tags may nest with `/`, e.g. `#work/project`.
-- A `+++`-delimited TOML frontmatter block at the very top of the file with a `tags` array. Any other frontmatter keys are ignored.
+- A frontmatter block at the very top of the file with a `tags` list. Any other frontmatter keys are ignored. See [Frontmatter formats](#frontmatter-formats) for the two formats a block can use.
 
 ```markdown
 +++
@@ -206,6 +207,41 @@ tags = ["work", "bug/auth"]
 
 Fixed the login bug today. #work #sprint-42
 ```
+
+#### Frontmatter formats
+
+A frontmatter block can use one of two formats. The opening fence on the first line selects the format, and the block closes on a later line with the same fence:
+
+- `+++` opens a TOML block, as in the examples on this page.
+- `---` opens a YAML block, the format of Obsidian, Jekyll and most Markdown tools.
+
+Both formats carry the same keys: `tags`, `title`, `aliases` and `status`. This note is equal to the TOML example above:
+
+```markdown
+---
+tags:
+  - work
+  - bug/auth
+---
+
+# 2026-07-22
+```
+
+YAML is less strict about types, so `selfnotes` reads it with less strictness too. A `tags` value can be a list or one comma-separated string (`tags: work, bug/auth`). An `aliases` value can be a list or one string. A number is read as its text, so `title: 2024` gives the title `2024`. A value of a different shape is ignored, and the other keys are still read.
+
+A `---` line is also a Markdown horizontal rule. Thus a `---` block is frontmatter only when it is a YAML mapping (`key: value` lines) or empty. A note that starts with a horizontal rule and some prose keeps that prose in its body.
+
+When `selfnotes` writes to an existing block, it keeps the format of that block. When a note has no block, `selfnotes` adds one in the format that `frontmatter_format` selects. This occurs when `selfnotes new` seeds tags or a status, and when `selfnotes status` or `selfnotes next` moves a note. The value is `"toml"` (the default) or `"yaml"`. Set it at the top level, in `[journal]`, or on a folder. The value of the journal or of the folder overrides the top-level value:
+
+```toml
+frontmatter_format = "yaml"    # every new block is YAML
+
+[[custom_folders]]
+name = "idea"
+frontmatter_format = "toml"    # except in this folder
+```
+
+A template that starts with its own block keeps the format of that block, whatever `frontmatter_format` says. You can also read and write the top-level value from the CLI: `selfnotes config get frontmatter-format` / `selfnotes config set frontmatter-format yaml`.
 
 Tags inside fenced code blocks (```` ``` ````) or inline code spans (`` `#notatag` ``) are ignored, so code samples do not pollute your tags.
 
@@ -220,7 +256,7 @@ $ selfnotes tags
 
 #### Default tags
 
-A config layer can seed tags onto every new note it creates. Set `default_tags` at the top level to tag everything, `[journal]`'s `default_tags` for journal entries, and a folder's `default_tags` for that folder; the effective set for a note is the global list plus the relevant per-source list. The tags are written into the note's `+++` frontmatter at creation (merged into any frontmatter a template already provides), so they are real, portable tags, not an invisible overlay, and only new notes are affected.
+A config layer can seed tags onto every new note it creates. Set `default_tags` at the top level to tag everything, `[journal]`'s `default_tags` for journal entries, and a folder's `default_tags` for that folder; the effective set for a note is the global list plus the relevant per-source list. The tags are written into the note's frontmatter at creation (merged into any frontmatter a template already provides, `+++` TOML or `---` YAML), so they are real, portable tags, not an invisible overlay, and only new notes are affected.
 
 ```toml
 default_tags = ["me"]          # on every new note
@@ -328,7 +364,7 @@ And in prose, `[[login-bug]]`, `[[PROJ-1]]`, and `[[Login bug investigation]]` a
 
 A note can also carry a `status`: where it sits in a workflow you declare, such as `backlog`, `todo`, `doing`, `staging`, `prod`. It is the piece that turns a folder of notes into a board of tickets.
 
-A status is not a tag, and it is not stored as one. A tag is an open set and a note can carry any number of them; a status is single-valued, exclusive and mutable, so it lives in its own key of the `+++` frontmatter and moving a note means replacing that value rather than adding another:
+A status is not a tag, and it is not stored as one. A tag is an open set and a note can carry any number of them; a status is single-valued, exclusive and mutable, so it lives in its own key of the frontmatter and moving a note means replacing that value rather than adding another:
 
 ```markdown
 +++
@@ -388,7 +424,7 @@ ideas/mr-pr-support.md: doing -> blocked
 
 Both accept a note by name, exactly as `links` and `open` do, or by path. The path form is what editor integrations use, since it needs no guessing about how a note is named and is never ambiguous between two folders holding the same name.
 
-Writing a status edits a file you wrote, so only one line changes. An existing `status` line is replaced where it stands, keeping its indentation and its place among the other keys; otherwise the assignment is inserted after the last top-level key, before any `[table]` and the comments introducing it. Comments, key order and formatting are left byte for byte as they were, and a frontmatter that is not valid TOML (or a `+++` fence that is never closed) is refused rather than guessed at.
+Writing a status edits a file you wrote, so only one line changes. An existing `status` line is replaced where it stands, keeping its indentation and its place among the other keys; otherwise the assignment is inserted after the last top-level key, before any `[table]` and the comments introducing it. Comments, key order and formatting are left byte for byte as they were, and a frontmatter that is not valid TOML (or a `+++` fence that is never closed) is refused rather than guessed at. A YAML block is edited the same way: the `status: "..."` line replaces the old entry (with any indented lines that continue it), or goes after the last key. The value is always quoted, so a status such as `yes` stays text. A `---` block that is not a valid YAML mapping is refused too.
 
 ### The board
 
@@ -658,6 +694,8 @@ default_tags = ["me"]
 prompt_tags = false
 # What spaces in a `selfnotes new` name become in the file name (omit to keep them).
 space_replacement = "-"
+# Format of the frontmatter block added to a note that has none: "toml" (+++, default) or "yaml" (---).
+frontmatter_format = "toml"
 # All-hex inline #tokens this long or longer are treated as git hashes, not tags (default 6; 0 disables).
 hash_tag_min_len = 6
 # Roster of people completed after an `@` (defaults to people.toml beside this file).
@@ -676,6 +714,8 @@ template_file = "~/.config/selfnotes/templates/journal.md"
 default_tags = ["daily"]
 # Section of the previous entry that {{last_day.tasks}} and {{last_day.todo}} read (default "Today").
 carry_over_section = "Today"
+# Journal entries get a YAML block instead of the top-level format.
+frontmatter_format = "yaml"
 
 [[custom_folders]]
 name = "ticket"
