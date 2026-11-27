@@ -101,8 +101,8 @@ pub enum Command {
     /// Show a note's status, or move it to another one.
     ///
     /// Without `<state>` nothing is written: the current status is printed, along with the statuses the note's folder
-    /// declares. Pass a state (or `--pick`) to move the note there, which rewrites the `status` line of its `+++`
-    /// frontmatter and leaves the rest of the file untouched.
+    /// declares. Pass a state (or `--pick`) to move the note there, which rewrites the `status` line of its frontmatter
+    /// (`+++` TOML or `---` YAML) and leaves the rest of the file untouched.
     Status {
         /// Note to inspect, by name (optionally `folder/name`) or by path.
         name: String,
@@ -232,12 +232,13 @@ pub enum ConfigAction {
     /// Print a single configuration value.
     Get {
         /// One of: journal-root, format, editor, cursor-format, space-replacement, hash-tag-min-len, people-file,
-        /// statuses, default-status, terminal-statuses.
+        /// frontmatter-format, statuses, default-status, terminal-statuses.
         key: String,
     },
     /// Set a value in the global configuration.
     Set {
-        /// One of: journal-root, format, editor, cursor-format, space-replacement, hash-tag-min-len, people-file.
+        /// One of: journal-root, format, editor, cursor-format, space-replacement, hash-tag-min-len, people-file,
+        /// frontmatter-format.
         key: String,
         /// The value to store.
         value: String,

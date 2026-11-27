@@ -15,6 +15,9 @@ use anyhow::{Context, Result};
 use glob::Pattern;
 use serde::{Deserialize, Serialize};
 
+use crate::frontmatter::Format as FrontmatterFormat;
+use crate::notes::JOURNAL_SOURCE;
+
 /// File name used for local, per-project configuration.
 pub const LOCAL_CONFIG_NAME: &str = ".selfnotes.toml";
 
@@ -30,6 +33,9 @@ pub const LOCAL_CONFIG_TEMPLATE: &str = "\
 # journal_root = \"~/work/journal\"
 # people_file  = \"~/work/people.toml\"
 # default_tags = [\"work\"]
+# The format of the frontmatter block that selfnotes adds to a new note that has
+# none: \"toml\" (`+++`, the default) or \"yaml\" (`---`).
+# frontmatter_format = \"yaml\"
 # What spaces in a `selfnotes new` name become in the file name, so \"login bug\"
 # is filed as `login-bug.md`. The note still reads `# login bug`.
 # space_replacement = \"-\"
@@ -50,6 +56,8 @@ pub const LOCAL_CONFIG_TEMPLATE: &str = "\
 # default_tags = [\"ticket\"]
 # # Ask for extra tags when the entry is created, as one comma-separated line.
 # prompt_tags = true
+# # Overrides the `frontmatter_format` above, for this folder only.
+# frontmatter_format = \"toml\"
 # # Overrides the `space_replacement` above, for this folder only.
 # space_replacement = \"_\"
 
@@ -115,6 +123,9 @@ pub struct Config {
     /// Whether `selfnotes new` asks for extra tags on top of the resolved `default_tags`, for every folder that
     /// declares nothing of its own. Unset means no prompt. The journal never prompts.
     pub prompt_tags: Option<bool>,
+    /// Format of the frontmatter block added to a new note that has none, for every source that declares none of its
+    /// own. Unset means TOML. A block that already exists keeps its own format.
+    pub frontmatter_format: Option<FrontmatterFormat>,
     /// Minimum length of an all-hexadecimal inline `#token` treated as a git hash rather than a tag. `Some(0)`
     /// disables the heuristic; unset uses [`DEFAULT_HASH_TAG_MIN_LEN`].
     pub hash_tag_min_len: Option<usize>,
@@ -229,6 +240,8 @@ pub struct JournalConfig {
     /// Tags seeded into the frontmatter of new journal entries, in addition to the global `default_tags`.
     #[serde(default)]
     pub default_tags: Vec<String>,
+    /// Format of the frontmatter block added to a new journal entry, overriding the top-level `frontmatter_format`.
+    pub frontmatter_format: Option<FrontmatterFormat>,
     /// Section of the previous entry that the `{{last_day.*}}` template placeholders read their checklist from.
     /// Defaults to [`DEFAULT_CARRY_OVER_SECTION`].
     pub carry_over_section: Option<String>,
@@ -275,6 +288,9 @@ pub struct FolderConfig {
     pub default_tags: Vec<String>,
     /// Whether creating an entry in this folder asks for extra tags, overriding the top-level `prompt_tags`.
     pub prompt_tags: Option<bool>,
+    /// Format of the frontmatter block added to a new entry in this folder, overriding the top-level
+    /// `frontmatter_format`.
+    pub frontmatter_format: Option<FrontmatterFormat>,
     /// Statuses this folder's entries move through, in workflow order.
     ///
     /// Unlike `default_tags`, this *replaces* the top-level `statuses` rather than adding to it: a workflow is an
@@ -373,6 +389,10 @@ impl Config {
             self.prompt_tags = other.prompt_tags;
         }
 
+        if other.frontmatter_format.is_some() {
+            self.frontmatter_format = other.frontmatter_format;
+        }
+
         if other.hash_tag_min_len.is_some() {
             self.hash_tag_min_len = other.hash_tag_min_len;
         }
@@ -406,6 +426,10 @@ impl Config {
 
             if !other_journal.default_tags.is_empty() {
                 journal.default_tags = other_journal.default_tags;
+            }
+
+            if other_journal.frontmatter_format.is_some() {
+                journal.frontmatter_format = other_journal.frontmatter_format;
             }
 
             if other_journal.carry_over_section.is_some() {
@@ -561,6 +585,40 @@ impl Config {
     /// else no prompt.
     pub fn folder_prompt_tags(&self, folder: &FolderConfig) -> bool {
         folder.prompt_tags.or(self.prompt_tags).unwrap_or(false)
+    }
+
+    /// Format of the frontmatter block added to a new note from `source` ([`JOURNAL_SOURCE`] or a folder name) that has
+    /// none: the source's own `frontmatter_format`, else the top-level one, else TOML.
+    ///
+    /// A source that is not configured (a folder removed since its notes were written) falls back to the top level.
+    pub fn frontmatter_format(&self, source: &str) -> FrontmatterFormat {
+        if source == JOURNAL_SOURCE {
+            return self.journal_frontmatter_format();
+        }
+
+        self.folder(source).map_or_else(
+            || self.frontmatter_format.unwrap_or(FrontmatterFormat::Toml),
+            |folder| self.folder_frontmatter_format(folder),
+        )
+    }
+
+    /// Format of the frontmatter block added to a new journal entry: `[journal]`'s own, else the top-level one, else
+    /// TOML.
+    pub fn journal_frontmatter_format(&self) -> FrontmatterFormat {
+        self.journal
+            .as_ref()
+            .and_then(|journal| journal.frontmatter_format)
+            .or(self.frontmatter_format)
+            .unwrap_or(FrontmatterFormat::Toml)
+    }
+
+    /// Format of the frontmatter block added to a new entry in `folder`: the folder's own, else the top-level one, else
+    /// TOML.
+    pub fn folder_frontmatter_format(&self, folder: &FolderConfig) -> FrontmatterFormat {
+        folder
+            .frontmatter_format
+            .or(self.frontmatter_format)
+            .unwrap_or(FrontmatterFormat::Toml)
     }
 
     /// Statuses `folder`'s entries move through: its own workflow, or the top-level one when it declares none.
@@ -1244,6 +1302,38 @@ mod tests {
     }
 
     #[test]
+    fn frontmatter_format_falls_back_from_the_source_to_the_top_level() {
+        let config: Config = toml::from_str(
+            r#"
+            frontmatter_format = "yaml"
+
+            [journal]
+            frontmatter_format = "toml"
+
+            [[custom_folders]]
+            name = "ticket"
+
+            [[custom_folders]]
+            name = "idea"
+            frontmatter_format = "toml"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.frontmatter_format(JOURNAL_SOURCE), FrontmatterFormat::Toml);
+        assert_eq!(config.frontmatter_format("ticket"), FrontmatterFormat::Yaml);
+        assert_eq!(config.frontmatter_format("idea"), FrontmatterFormat::Toml);
+        // A folder no longer configured still follows the top level.
+        assert_eq!(config.frontmatter_format("gone"), FrontmatterFormat::Yaml);
+        assert_eq!(Config::default().frontmatter_format("ticket"), FrontmatterFormat::Toml);
+    }
+
+    #[test]
+    fn an_unknown_frontmatter_format_is_a_load_error() {
+        assert!(toml::from_str::<Config>("frontmatter_format = \"json\"").is_err());
+    }
+
+    #[test]
     fn the_local_config_template_is_all_commentary() {
         // The file `config new` writes must load as an empty config, so it changes nothing until it is edited.
         let config: Config = toml::from_str(LOCAL_CONFIG_TEMPLATE).unwrap();
@@ -1262,6 +1352,7 @@ mod tests {
         assert_eq!(config.journal_root.as_deref(), Some("~/work/journal"));
         assert_eq!(config.people_file.as_deref(), Some("~/work/people.toml"));
         assert_eq!(config.default_tags, ["work"]);
+        assert_eq!(config.frontmatter_format, Some(FrontmatterFormat::Yaml));
         assert!(
             config
                 .journal
@@ -1273,6 +1364,7 @@ mod tests {
         let folder = config.folder("ticket").expect("the example folder");
         assert_eq!(folder.path.as_deref(), Some("tickets"));
         assert_eq!(folder.default_tags, ["ticket"]);
+        assert_eq!(folder.frontmatter_format, Some(FrontmatterFormat::Toml));
 
         let fields: Vec<&str> = folder.fields.iter().map(|field| field.name.as_str()).collect();
         assert_eq!(fields, ["priority", "assignee"]);

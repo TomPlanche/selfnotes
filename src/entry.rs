@@ -7,6 +7,7 @@ use chrono::{Datelike, NaiveDate};
 
 use crate::carryover;
 use crate::config::{self, Config, FolderConfig};
+use crate::frontmatter::Format;
 use crate::status::{self, Workflow};
 use crate::template::{self, Context, Cursor};
 
@@ -57,7 +58,15 @@ pub fn create_journal(config: &Config, date: NaiveDate) -> Result<Entry> {
     let default = "# {{date}}\n\n";
 
     // No status: the journal does not track one (see `Workflow::for_source`).
-    write_entry(&path, template, default, &ctx, &config.journal_default_tags(), None)
+    write_entry(
+        &path,
+        template,
+        default,
+        &ctx,
+        &config.journal_default_tags(),
+        None,
+        config.journal_frontmatter_format(),
+    )
 }
 
 /// Create an entry in a custom folder: `<root>/<folder.path>/<name>.<format>`.
@@ -105,7 +114,15 @@ pub fn create_folder_entry(
         }
     }
 
-    write_entry(&path, template, default, &ctx, &tags, status)
+    write_entry(
+        &path,
+        template,
+        default,
+        &ctx,
+        &tags,
+        status,
+        config.folder_frontmatter_format(folder),
+    )
 }
 
 /// Resolve the directory a folder's entries live in: `<root>/<folder.path-or-name>`.
@@ -209,7 +226,8 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 ///
 /// `template_file` is an optional path to a template; when absent, `default` is rendered instead. Both go through
 /// placeholder substitution, and any `default_tags` and `default_status` are seeded into the note's frontmatter before
-/// rendering (so a `{{cursor}}` position stays correct). A template that sets its own `status` keeps it.
+/// rendering (so a `{{cursor}}` position stays correct). A template that sets its own `status` keeps it. When the
+/// template has no frontmatter, the seeded values go into a new block in the `frontmatter_format` of the source.
 fn write_entry(
     path: &Path,
     template_file: Option<&str>,
@@ -217,6 +235,7 @@ fn write_entry(
     ctx: &Context,
     default_tags: &[String],
     default_status: Option<&str>,
+    frontmatter_format: Format,
 ) -> Result<Entry> {
     if path.exists() {
         return Ok(Entry {
@@ -242,8 +261,8 @@ fn write_entry(
 
     // Status first: seeding tags re-serializes the frontmatter table, which sorts the keys, so a status already in
     // place is sorted with them instead of being appended after the block a template laid out.
-    let raw = status::seed(&raw, default_status);
-    let raw = crate::notes::ensure_frontmatter_tags(&raw, default_tags);
+    let raw = status::seed(&raw, default_status, frontmatter_format);
+    let raw = crate::notes::ensure_frontmatter_tags(&raw, default_tags, frontmatter_format);
     let rendered = template::render(&raw, ctx);
 
     std::fs::write(path, &rendered.content).with_context(|| format!("writing entry {}", path.display()))?;
@@ -463,6 +482,63 @@ mod tests {
             std::fs::read_to_string(&entry.path)
                 .unwrap()
                 .contains(r#"tags = ["me", "ticket", "auth", "bug/login"]"#)
+        );
+    }
+
+    #[test]
+    fn a_new_entry_gets_its_block_in_the_configured_format() {
+        let root = TempRoot::new("frontmatter-format");
+        let mut config = root.config(None);
+        config.frontmatter_format = Some(Format::Yaml);
+
+        let folder = FolderConfig {
+            default_tags: vec!["ticket".into()],
+            statuses: vec!["todo".into(), "done".into()],
+            ..ticket_folder()
+        };
+
+        let entry = create_folder_entry(&config, &folder, "login-bug", Vec::new(), &["auth".into()]).unwrap();
+        let content = std::fs::read_to_string(&entry.path).unwrap();
+
+        assert!(
+            content.starts_with("---\nstatus: \"todo\"\ntags: [\"ticket\", \"auth\"]\n---\n\n# login-bug\n"),
+            "{content}"
+        );
+
+        // The folder's own setting wins over the top level.
+        let folder = FolderConfig {
+            frontmatter_format: Some(Format::Toml),
+            ..folder
+        };
+        let entry = create_folder_entry(&config, &folder, "other", Vec::new(), &[]).unwrap();
+        let content = std::fs::read_to_string(&entry.path).unwrap();
+
+        assert!(
+            content.starts_with("+++\nstatus = \"todo\"\ntags = [\"ticket\"]\n+++\n"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_template_block_keeps_its_own_format() {
+        let root = TempRoot::new("frontmatter-format-template");
+        let template = root.0.join("ticket.md");
+        std::fs::write(&template, "+++\ntitle = \"{{name}}\"\n+++\n\n# {{name}}\n").unwrap();
+
+        let mut config = root.config(None);
+        config.frontmatter_format = Some(Format::Yaml);
+        let folder = FolderConfig {
+            template_file: Some(template.display().to_string()),
+            default_tags: vec!["ticket".into()],
+            ..ticket_folder()
+        };
+
+        let entry = create_folder_entry(&config, &folder, "login-bug", Vec::new(), &[]).unwrap();
+        let content = std::fs::read_to_string(&entry.path).unwrap();
+
+        assert!(
+            content.starts_with("+++\ntags = [\"ticket\"]\ntitle = \"login-bug\"\n+++\n"),
+            "{content}"
         );
     }
 

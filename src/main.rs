@@ -7,6 +7,7 @@ mod cli;
 mod config;
 mod date;
 mod entry;
+mod frontmatter;
 mod import;
 mod list;
 mod lsp;
@@ -323,7 +324,7 @@ fn run_status(name: &str, state: Option<&str>, pick: bool) -> Result<()> {
         )
     })?;
 
-    apply_status(&config, &note.file.path, &content, current.as_deref(), target)
+    apply_status(&config, note, &content, current.as_deref(), target)
 }
 
 /// Handle `next`: move a note one step along its folder's workflow.
@@ -341,7 +342,7 @@ fn run_next(name: &str) -> Result<()> {
             .default_status()
             .context("the folder declares no statuses to start from")?;
 
-        return apply_status(&config, &note.file.path, &content, None, first);
+        return apply_status(&config, note, &content, None, first);
     };
 
     let resolved = workflow.resolve(current).with_context(|| {
@@ -361,7 +362,7 @@ fn run_next(name: &str) -> Result<()> {
         return Ok(());
     };
 
-    apply_status(&config, &note.file.path, &content, Some(current), next)
+    apply_status(&config, note, &content, Some(current), next)
 }
 
 /// Handle `board`: group every tracked note by the status it carries.
@@ -475,8 +476,10 @@ fn workflow_line(workflow: &Workflow<'_>, current: Option<&str>) -> String {
 /// Write `target` into the note's frontmatter and report the move.
 ///
 /// A note already in `target` is left alone: rewriting it would touch the file's modification time, which is what
-/// every listing here orders by, for no change at all.
-fn apply_status(config: &Config, path: &Path, content: &str, current: Option<&str>, target: &str) -> Result<()> {
+/// every listing here orders by, for no change at all. A note with no frontmatter gets a block in the
+/// `frontmatter_format` of its source.
+fn apply_status(config: &Config, note: &IndexedNote, content: &str, current: Option<&str>, target: &str) -> Result<()> {
+    let path = &note.file.path;
     let shown = display_path(config, path);
 
     if current == Some(target) {
@@ -485,7 +488,8 @@ fn apply_status(config: &Config, path: &Path, content: &str, current: Option<&st
         return Ok(());
     }
 
-    let updated = status::set(content, target).with_context(|| format!("updating {}", path.display()))?;
+    let updated = status::set(content, target, config.frontmatter_format(&note.file.source))
+        .with_context(|| format!("updating {}", path.display()))?;
 
     std::fs::write(path, updated).with_context(|| format!("writing note {}", path.display()))?;
 
@@ -943,6 +947,50 @@ fn print_people(directory: &people::Directory, path: &Path) {
     }
 }
 
+/// Print the effective value of each config key, after every layer is merged.
+fn print_effective_values(merged: &Config) {
+    println!();
+    println!("effective values:");
+    println!(
+        "  journal-root       = {}",
+        merged.journal_root.as_deref().unwrap_or("<unset>")
+    );
+    println!("  format             = {}", merged.journal_format());
+    println!(
+        "  editor             = {}",
+        merged.editor.as_deref().unwrap_or("<unset>")
+    );
+    println!("  cursor-format      = {}", merged.cursor_format());
+    // Quoted, since the empty string is a meaningful value here and would otherwise read as unset.
+    println!(
+        "  space-replacement  = {}",
+        merged
+            .space_replacement
+            .as_deref()
+            .map_or_else(|| "<unset>".to_owned(), |value| format!("\"{value}\""))
+    );
+    println!(
+        "  people-file        = {}",
+        people::path(merged).map_or_else(|| "<unavailable>".to_owned(), |path| path.display().to_string())
+    );
+    println!(
+        "  prompt-tags        = {}",
+        merged
+            .prompt_tags
+            .map_or_else(|| "<unset>".to_owned(), |value| value.to_string())
+    );
+    println!(
+        "  frontmatter-format = {}",
+        merged.frontmatter_format.unwrap_or(frontmatter::Format::Toml).key()
+    );
+    println!("  statuses           = {}", status_list(&merged.statuses));
+    println!(
+        "  default-status     = {}",
+        merged.default_status.as_deref().unwrap_or("<unset>")
+    );
+    println!("  terminal-statuses  = {}", status_list(&merged.terminal_statuses));
+}
+
 /// Handle the `config` subcommand.
 fn run_config(action: ConfigAction) -> Result<()> {
     match action {
@@ -961,42 +1009,7 @@ fn run_config(action: ConfigAction) -> Result<()> {
 
             let merged = config::load()?;
 
-            println!();
-            println!("effective values:");
-            println!(
-                "  journal-root      = {}",
-                merged.journal_root.as_deref().unwrap_or("<unset>")
-            );
-            println!("  format            = {}", merged.journal_format());
-            println!(
-                "  editor            = {}",
-                merged.editor.as_deref().unwrap_or("<unset>")
-            );
-            println!("  cursor-format     = {}", merged.cursor_format());
-            // Quoted, since the empty string is a meaningful value here and would otherwise read as unset.
-            println!(
-                "  space-replacement = {}",
-                merged
-                    .space_replacement
-                    .as_deref()
-                    .map_or_else(|| "<unset>".to_owned(), |value| format!("\"{value}\""))
-            );
-            println!(
-                "  people-file       = {}",
-                people::path(&merged).map_or_else(|| "<unavailable>".to_owned(), |path| path.display().to_string())
-            );
-            println!(
-                "  prompt-tags       = {}",
-                merged
-                    .prompt_tags
-                    .map_or_else(|| "<unset>".to_owned(), |value| value.to_string())
-            );
-            println!("  statuses          = {}", status_list(&merged.statuses));
-            println!(
-                "  default-status    = {}",
-                merged.default_status.as_deref().unwrap_or("<unset>")
-            );
-            println!("  terminal-statuses = {}", status_list(&merged.terminal_statuses));
+            print_effective_values(&merged);
         },
         ConfigAction::Get { key } => {
             let config = config::load()?;
@@ -1010,6 +1023,7 @@ fn run_config(action: ConfigAction) -> Result<()> {
                 "hash-tag-min-len" => Some(config.hash_tag_min_len().to_string()),
                 "people-file" => people::path(&config).map(|path| path.display().to_string()),
                 "prompt-tags" => config.prompt_tags.map(|value| value.to_string()),
+                "frontmatter-format" => config.frontmatter_format.map(|format| format.key().to_owned()),
                 "statuses" => list_value(&config.statuses),
                 "default-status" => config.default_status,
                 "terminal-statuses" => list_value(&config.terminal_statuses),
@@ -1033,6 +1047,11 @@ fn run_config(action: ConfigAction) -> Result<()> {
                 "people-file" => config.people_file = Some(value),
                 "prompt-tags" => {
                     config.prompt_tags = Some(value.parse().context("prompt-tags must be `true` or `false`")?);
+                },
+                "frontmatter-format" => {
+                    config.frontmatter_format = Some(
+                        frontmatter::Format::from_key(&value).context("frontmatter-format must be `toml` or `yaml`")?,
+                    );
                 },
                 "hash-tag-min-len" => {
                     config.hash_tag_min_len = Some(

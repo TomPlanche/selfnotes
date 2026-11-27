@@ -2,17 +2,19 @@
 //!
 //! A status is not a tag. A tag is an open, multi-valued set, while a status is single-valued, exclusive and mutable:
 //! a note is in exactly one of `backlog`, `todo`, `doing`, ... at a time, and moving it means replacing that value
-//! rather than adding another. So it lives in its own `status` key of the `+++` frontmatter, and the values it may
+//! rather than adding another. So it lives in its own `status` key of the frontmatter, and the values it may
 //! take are declared per folder (see [`crate::config::FolderConfig::statuses`]) rather than fixed by this crate: a
 //! ticket folder ends at `prod`, an ideas folder ends at `dropped`, and neither ladder belongs in the binary.
 //!
 //! Writing a status edits a file the user wrote, so [`set`] replaces (or inserts) a single line and leaves every other
-//! byte of the frontmatter alone. A `toml::Table` round-trip would be shorter but would also reorder the keys and
-//! discard the comments, which is not an acceptable thing to do to someone's note.
+//! byte of the frontmatter alone, in whichever format the note already uses. A `toml::Table` round-trip would be
+//! shorter but would also reorder the keys and discard the comments, which is not an acceptable thing to do to
+//! someone's note.
 
 use anyhow::{Result, bail};
 
 use crate::config::{Config, FolderConfig};
+use crate::frontmatter::{self, Format};
 use crate::notes;
 
 /// Frontmatter key a note's status is written to and read from.
@@ -151,21 +153,43 @@ pub fn matches(note_status: Option<&str>, wanted: &[String]) -> bool {
 ///
 /// An existing `status` line is replaced in place, keeping its indentation and its position among the other keys;
 /// otherwise the assignment is inserted after the last top-level key, before any `[table]` and the comments that
-/// introduce it. Everything else, comments and key order included, is left byte for byte as it was. A note with no
-/// frontmatter gets a fresh block.
+/// introduce it. A YAML block gets the same treatment, with `status: "..."` going after its last key. Everything else,
+/// comments and key order included, is left byte for byte as it was. A note with no frontmatter gets a fresh block in
+/// the `new_block` format.
 ///
-/// Errors rather than guessing when the frontmatter cannot be edited safely: an unterminated `+++` fence, a block that
-/// is not valid TOML, or an edit whose result does not read back as the status just written.
-pub fn set(content: &str, status: &str) -> Result<String> {
-    match notes::split_frontmatter(content) {
-        (Some(frontmatter), body) => match replace_or_insert(frontmatter, status) {
-            Some(updated) => Ok(format!("+++\n{updated}+++\n{body}")),
-            None => bail!("the note's `+++` frontmatter is not valid TOML; fix it and try again"),
+/// Errors rather than guessing when the frontmatter cannot be edited safely: an unterminated fence, a block that is not
+/// valid TOML or YAML, or an edit whose result does not read back as the status just written.
+pub fn set(content: &str, status: &str, new_block: Format) -> Result<String> {
+    match frontmatter::split(content) {
+        (Some(block), body) => {
+            let updated = match block.format {
+                Format::Toml => replace_or_insert(block.text, status),
+                Format::Yaml => frontmatter::set_yaml_entry(
+                    block.text,
+                    KEY,
+                    &frontmatter::yaml_string(status),
+                    &yaml_rust2::Yaml::String(status.to_owned()),
+                ),
+            };
+
+            match updated {
+                Some(updated) => Ok(block.format.wrap(&updated) + body),
+                None => bail!(
+                    "the note's `{}` frontmatter could not be edited safely (is it valid {}?); fix it and try again",
+                    block.format.fence(),
+                    block.format.name()
+                ),
+            }
         },
-        (None, _) if opens_a_fence(content) => {
-            bail!("the note opens a `+++` frontmatter that is never closed; fix it and try again")
+        (None, _) => match frontmatter::opening_fence(content) {
+            Some(Format::Toml) => {
+                bail!("the note opens a `+++` frontmatter that is never closed; fix it and try again")
+            },
+            Some(Format::Yaml) => bail!(
+                "the note opens a `---` frontmatter that is never closed or is not a YAML mapping; fix it and try again"
+            ),
+            None => set(&frontmatter::with_empty_block(content, new_block), status, new_block),
         },
-        (None, _) => Ok(format!("+++\n{}\n+++\n\n{content}", assignment(status))),
     }
 }
 
@@ -175,7 +199,7 @@ pub fn set(content: &str, status: &str) -> Result<String> {
 /// Never overwrites: a template that sets its own `status` (from a custom field, say) has already said what the entry
 /// starts as. A frontmatter that cannot be edited is left untouched rather than failing the creation, mirroring how
 /// [`crate::notes::ensure_frontmatter_tags`] tolerates one it cannot parse.
-pub fn seed(content: &str, status: Option<&str>) -> String {
+pub fn seed(content: &str, status: Option<&str>, new_block: Format) -> String {
     let Some(status) = status else {
         return content.to_owned();
     };
@@ -184,13 +208,7 @@ pub fn seed(content: &str, status: Option<&str>) -> String {
         return content.to_owned();
     }
 
-    set(content, status).unwrap_or_else(|_| content.to_owned())
-}
-
-/// Whether the first line of `content` opens a frontmatter fence, used to tell "no frontmatter" from "a frontmatter
-/// that was never closed".
-fn opens_a_fence(content: &str) -> bool {
-    content.lines().next().is_some_and(|line| line.trim_end() == "+++")
+    set(content, status, new_block).unwrap_or_else(|_| content.to_owned())
 }
 
 /// Rewrite one frontmatter block so it assigns `status`, or `None` when it is not TOML we can safely edit.
@@ -324,7 +342,7 @@ mod tests {
         let note =
             "+++\n# what this note is\ntags = [\"idea\"]\nstatus = \"todo\"\ntitle = \"Login bug\"\n+++\n\n# body\n";
 
-        let updated = set(note, "doing").unwrap();
+        let updated = set(note, "doing", Format::Toml).unwrap();
 
         assert_eq!(
             updated,
@@ -337,7 +355,7 @@ mod tests {
         let note = "+++\ntags = [\"idea\"]\n+++\n\n# body\n";
 
         assert_eq!(
-            set(note, "backlog").unwrap(),
+            set(note, "backlog", Format::Toml).unwrap(),
             "+++\ntags = [\"idea\"]\nstatus = \"backlog\"\n+++\n\n# body\n"
         );
     }
@@ -347,7 +365,7 @@ mod tests {
         let note = "+++\ntags = [\"idea\"]\n\n# who owns this\n[meta]\nowner = \"tom\"\n+++\n\nbody\n";
 
         assert_eq!(
-            set(note, "todo").unwrap(),
+            set(note, "todo", Format::Toml).unwrap(),
             "+++\ntags = [\"idea\"]\nstatus = \"todo\"\n\n# who owns this\n[meta]\nowner = \"tom\"\n+++\n\nbody\n"
         );
     }
@@ -355,20 +373,60 @@ mod tests {
     #[test]
     fn a_note_without_frontmatter_gets_one() {
         assert_eq!(
-            set("# body\n", "todo").unwrap(),
+            set("# body\n", "todo", Format::Toml).unwrap(),
             "+++\nstatus = \"todo\"\n+++\n\n# body\n"
         );
     }
 
     #[test]
     fn an_unparseable_or_unterminated_frontmatter_is_refused() {
-        assert!(set("+++\ntags = [\n+++\n\nbody\n", "todo").is_err());
-        assert!(set("+++\ntags = []\n\nbody\n", "todo").is_err());
+        assert!(set("+++\ntags = [\n+++\n\nbody\n", "todo", Format::Toml).is_err());
+        assert!(set("+++\ntags = []\n\nbody\n", "todo", Format::Toml).is_err());
+    }
+
+    #[test]
+    fn a_yaml_status_is_replaced_in_place() {
+        let note = "---\n# what this note is\ntags: [idea]\nstatus: todo\ntitle: Login bug\n---\n\n# body\n";
+
+        assert_eq!(
+            set(note, "doing", Format::Toml).unwrap(),
+            "---\n# what this note is\ntags: [idea]\nstatus: \"doing\"\ntitle: Login bug\n---\n\n# body\n"
+        );
+    }
+
+    #[test]
+    fn a_yaml_status_is_added_after_the_last_key() {
+        let note = "---\ntags:\n  - idea\n---\n\nbody\n";
+        let updated = set(note, "yes", Format::Toml).unwrap();
+
+        // Quoted, so a status like `yes` stays a string rather than turning into a boolean.
+        assert_eq!(updated, "---\ntags:\n  - idea\nstatus: \"yes\"\n---\n\nbody\n");
+        assert_eq!(read(&updated).as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn a_note_without_frontmatter_gets_a_block_in_the_given_format() {
+        assert_eq!(
+            set("# body\n", "todo", Format::Yaml).unwrap(),
+            "---\nstatus: \"todo\"\n---\n\n# body\n"
+        );
+        // An existing block keeps its own format, whatever the setting says.
+        assert_eq!(
+            set("+++\n+++\nbody\n", "todo", Format::Yaml).unwrap(),
+            "+++\nstatus = \"todo\"\n+++\nbody\n"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_yaml_frontmatter_is_refused() {
+        assert!(set("---\ntags: [\n---\n\nbody\n", "todo", Format::Toml).is_err());
+        assert!(set("---\ntags: []\n\nbody\n", "todo", Format::Toml).is_err());
+        assert!(set("---\n\"status\": todo\n---\nbody\n", "doing", Format::Toml).is_err());
     }
 
     #[test]
     fn a_status_value_is_escaped_rather_than_pasted() {
-        let updated = set("# body\n", "in \"review\"").unwrap();
+        let updated = set("# body\n", "in \"review\"", Format::Toml).unwrap();
 
         assert_eq!(read(&updated).as_deref(), Some("in \"review\""));
     }
@@ -377,10 +435,10 @@ mod tests {
     fn seeding_never_overwrites_a_status_the_template_already_set() {
         let note = "+++\nstatus = \"doing\"\n+++\n\nbody\n";
 
-        assert_eq!(seed(note, Some("backlog")), note);
-        assert_eq!(seed("body\n", None), "body\n");
+        assert_eq!(seed(note, Some("backlog"), Format::Toml), note);
+        assert_eq!(seed("body\n", None, Format::Toml), "body\n");
         assert_eq!(
-            seed("body\n", Some("backlog")),
+            seed("body\n", Some("backlog"), Format::Toml),
             "+++\nstatus = \"backlog\"\n+++\n\nbody\n"
         );
     }
